@@ -1,16 +1,20 @@
 import base64
+import hashlib
 import logging
 import os
+import random
 import sqlite3
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
+from urllib.parse import quote
 
 import requests
 import telebot
-from dotenv import load_dotenv
+from dotenv import load_dotenv, set_key
 from telebot.apihelper import ApiTelegramException
 from telebot.types import (
     ReplyKeyboardMarkup,
@@ -22,32 +26,71 @@ from telebot.types import (
 # ================= SETTINGS =================
 
 BASE_DIR = Path(__file__).resolve().parent
+ENV_FILE = BASE_DIR / ".env"
 
-load_dotenv(BASE_DIR / ".env")
+load_dotenv(ENV_FILE)
+
+
+def ask(name, title, check=None):
+    """Спрашивает значение в консоли, пока check его не примет, и сохраняет в .env."""
+
+    while True:
+        value = input(f"\n{title}\n> ").strip()
+
+        if not check:
+            break
+
+        try:
+            if value and check(value).ok:
+                break
+            print("Не подошёл. Скопируйте токен целиком и вставьте ещё раз.")
+
+        except (requests.RequestException, ValueError):
+            print("Не удалось проверить. Проверьте интернет и вставьте токен ещё раз.")
+
+    if value:
+        set_key(ENV_FILE, name, value)
+        os.environ[name] = value
+
+
+def first_run():
+    print("Первый запуск. Вставьте токены, они сохранятся в файл .env на этом компьютере.")
+
+    ask(
+        "BOT_TOKEN",
+        "Токен бота от @BotFather:",
+        lambda token: requests.get(f"https://api.telegram.org/bot{token}/getMe", timeout=15)
+    )
+    ask(
+        "CRYPTO_TOKEN",
+        "Токен оплаты: @CryptoBot -> Crypto Pay -> My Apps:",
+        lambda token: requests.get(
+            "https://pay.crypt.bot/api/getMe",
+            headers={"Crypto-Pay-API-Token": token},
+            timeout=15
+        )
+    )
+    ask("CF_ACCOUNT_ID", "Cloudflare Account ID (если нет, просто нажмите Enter):")
+
+    if os.getenv("CF_ACCOUNT_ID"):
+        ask("CF_API_TOKEN", "Cloudflare API Token:")
+
+
+if not (os.getenv("BOT_TOKEN") and os.getenv("CRYPTO_TOKEN")):
+    if not (sys.stdin and sys.stdin.isatty()):
+        raise SystemExit(
+            "Нужны BOT_TOKEN и CRYPTO_TOKEN. "
+            "Задайте их в настройках хостинга или в файле .env (образец в .env.example)."
+        )
+    first_run()
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 CRYPTO_TOKEN = os.getenv("CRYPTO_TOKEN")
 CF_ACCOUNT_ID = os.getenv("CF_ACCOUNT_ID")
 CF_API_TOKEN = os.getenv("CF_API_TOKEN")
 FAL_KEY = os.getenv("FAL_KEY")
-ADMIN_ID = os.getenv("ADMIN_ID")
 
 USE_CLOUDFLARE = bool(CF_ACCOUNT_ID and CF_API_TOKEN)
-
-if not (BOT_TOKEN and CRYPTO_TOKEN):
-    raise SystemExit(
-        "Нужны BOT_TOKEN и CRYPTO_TOKEN. "
-        "Скопируйте .env.example в .env и впишите токены."
-    )
-
-if not (USE_CLOUDFLARE or FAL_KEY):
-    raise SystemExit(
-        "Не задана нейросеть. Впишите в .env CF_ACCOUNT_ID и CF_API_TOKEN "
-        "(бесплатно) или FAL_KEY (платно)."
-    )
-
-if ADMIN_ID and not ADMIN_ID.isdigit():
-    raise SystemExit("ADMIN_ID должен быть числом, его показывает кнопка «ПРОФИЛЬ».")
 
 DB_PATH = os.getenv("DB_PATH") or str(BASE_DIR / "bot.db")
 
@@ -62,7 +105,9 @@ TARIFFS = {
     "4.99$": ("4.99", 240)
 }
 
-ADMIN_CREDITS = 100  # картинки владельцу для проверки бота
+# Кто первым откроет ссылку с этим кодом, получит картинки для проверки бота
+OWNER_CODE = hashlib.sha256(BOT_TOKEN.encode()).hexdigest()[:16]
+OWNER_CREDITS = 100
 
 # Бесплатная нейросеть: около 95 картинок 1024x1024 в сутки на весь бот
 CF_MODEL = "@cf/black-forest-labs/flux-2-klein-4b"
@@ -146,6 +191,10 @@ def balance(user_id):
         " - (SELECT COUNT(*) FROM generations WHERE user_id = ?)",
         (user_id, user_id)
     )[0][0]
+
+
+def owner_claimed():
+    return bool(db("SELECT 1 FROM invoices WHERE invoice_id < 0"))
 
 
 credit_lock = threading.Lock()
@@ -378,7 +427,20 @@ def send_banner(chat_id, banner, caption, kb):
 
 @bot.message_handler(commands=["start"])
 def start(message):
-    drawing.discard(message.from_user.id)
+    user_id = message.from_user.id
+    drawing.discard(user_id)
+
+    if message.text == f"/start {OWNER_CODE}" and not owner_claimed():
+        # Отрицательный номер не пересечётся со счетами Crypto Pay
+        db(
+            "INSERT INTO invoices (invoice_id, user_id, status, credits)"
+            " VALUES (?, ?, 'delivered', ?)",
+            (-user_id, user_id, OWNER_CREDITS)
+        )
+        bot.send_message(
+            message.chat.id,
+            f"Вы владелец ✅ Начислено картинок для проверки: {OWNER_CREDITS}"
+        )
 
     send_banner(
         message.chat.id,
@@ -434,7 +496,7 @@ class DailyLimit(Exception):
 
 
 def generate_image(prompt):
-    """Рисует в Cloudflare, а если он не настроен или лимит на сегодня вышел, в fal.ai."""
+    """Рисует в Cloudflare, при исчерпанном лимите в fal.ai, а без ключей в Pollinations."""
 
     if USE_CLOUDFLARE:
         try:
@@ -444,7 +506,10 @@ def generate_image(prompt):
             if not FAL_KEY:
                 raise
 
-    return fal_image(prompt)
+    if FAL_KEY:
+        return fal_image(prompt)
+
+    return pollinations_image(prompt)
 
 
 def cloudflare_image(prompt):
@@ -503,6 +568,65 @@ def fal_image(prompt):
     image.raise_for_status()
 
     return image.content
+
+
+pollinations_lock = threading.Lock()
+
+
+def pollinations(http_method, url, **kwargs):
+    """Запрос без ключа. Сервис пускает раз в 45 секунд, поэтому ждём свою очередь."""
+
+    for _ in range(4):
+        r = requests.request(http_method, url, timeout=120, **kwargs)
+
+        if r.ok:
+            return r
+
+        wait = int(r.headers.get("Retry-After", 45))
+
+        if r.status_code not in (402, 429, 503) or wait > 90:
+            break
+
+        time.sleep(wait + 1)
+
+    raise RuntimeError(f"Pollinations {r.status_code}: {r.text[:300]}")
+
+
+def pollinations_image(prompt):
+    with pollinations_lock:
+        # Модель знает только английский
+        if not prompt.isascii():
+            try:
+                prompt = pollinations("POST", "https://text.pollinations.ai/", json={
+                    "messages": [
+                        {
+                            "role": "system",
+                            "content": "Translate the image description into English. "
+                                       "Reply with the translation only."
+                        },
+                        {"role": "user", "content": prompt}
+                    ]
+                }).text.strip() or prompt
+
+            except (RuntimeError, requests.RequestException) as e:
+                log.warning("Не удалось перевести описание, рисую как есть: %s", e)
+
+        # Описание передаётся в адресе, слишком длинный адрес сервер не примет
+        r = pollinations(
+            "GET",
+            "https://image.pollinations.ai/prompt/" + quote(prompt[:1000], safe=""),
+            params={
+                "width": 768,
+                "height": 768,
+                "seed": random.randrange(10 ** 9),
+                "safe": "true"
+            }
+        )
+
+    if not r.headers.get("Content-Type", "").startswith("image/"):
+        raise RuntimeError(f"Pollinations вернул не картинку: {r.text[:300]}")
+
+    return r.content
 
 
 def draw(chat_id, user_id, prompt):
@@ -663,18 +787,42 @@ def handler(message):
 
 
 if __name__ == "__main__":
+    while True:
+        try:
+            username = bot.get_me().username
+            break
+
+        except requests.RequestException:
+            log.warning("Нет связи с Telegram, пробую ещё раз через 10 секунд")
+            time.sleep(10)
+
+        except ApiTelegramException as e:
+            if e.error_code not in (401, 404):
+                raise
+
+            raise SystemExit(
+                "Telegram не принял токен бота. Возьмите новый у @BotFather "
+                "и замените им старый: на своём компьютере удалите файл .env и запустите "
+                "бота снова, на хостинге поменяйте BOT_TOKEN в настройках."
+            )
+
     # Бот остановился посреди рисования: возвращаем списанные картинки
     db("DELETE FROM generations WHERE status = 'pending'")
 
-    # Отрицательный номер не пересечётся со счетами Crypto Pay
-    if ADMIN_ID:
-        db(
-            "INSERT OR IGNORE INTO invoices (invoice_id, user_id, status, credits)"
-            " VALUES (?, ?, 'delivered', ?)",
-            (-int(ADMIN_ID), int(ADMIN_ID), ADMIN_CREDITS)
-        )
-
     threading.Thread(target=checker, daemon=True).start()
 
-    log.info("BOT STARTED")
+    if not (USE_CLOUDFLARE or FAL_KEY):
+        log.warning(
+            "Ключей нейросети нет, рисую через Pollinations: одна картинка в 45 секунд, "
+            "с логотипом. Перед продажами добавьте ключи Cloudflare."
+        )
+
+    log.info("Бот работает: https://t.me/%s", username)
+
+    if not owner_claimed():
+        log.info(
+            "Картинки для проверки без оплаты (никому не давайте эту ссылку): "
+            "https://t.me/%s?start=%s", username, OWNER_CODE
+        )
+
     bot.infinity_polling()
